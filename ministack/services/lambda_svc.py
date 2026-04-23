@@ -107,6 +107,51 @@ def _get_docker_client():
     except Exception:
         return None
 
+_auto_network: str | None = None
+_auto_ip: str | None = None
+
+
+def _detect_own_network() -> tuple[str, str]:
+    """Auto-detect this container's Docker network and IP. Cached after first call.
+
+    When ministack runs in a container (e.g. via docker-compose), the compose-created
+    network (like ``ministack_default``) differs from the default ``bridge`` network.
+    Lambda containers must be placed on the same network so they can reach the
+    Runtime API server.
+
+    Returns (network_name, our_ip) or ("", "") if not in a container.
+    """
+    global _auto_network, _auto_ip
+    if _auto_network is not None:
+        return _auto_network, _auto_ip or ""
+    _auto_network = ""
+    _auto_ip = ""
+    if not _running_in_container():
+        return _auto_network, _auto_ip
+    client = _get_docker_client()
+    if not client:
+        return _auto_network, _auto_ip
+    try:
+        import socket
+        hostname = socket.gethostname()
+        our_container = client.containers.get(hostname)
+        networks = our_container.attrs.get("NetworkSettings", {}).get("Networks", {})
+        for net_name, net_info in networks.items():
+            if net_name != "bridge":
+                ip = net_info.get("IPAddress", "")
+                if ip:
+                    _auto_network, _auto_ip = net_name, ip
+                    return _auto_network, _auto_ip
+        for net_name, net_info in networks.items():
+            ip = net_info.get("IPAddress", "")
+            if ip:
+                _auto_network, _auto_ip = net_name, ip
+                return _auto_network, _auto_ip
+    except Exception:
+        pass
+    return _auto_network, _auto_ip
+
+
 _functions = AccountScopedDict()  # function_name -> FunctionRecord
 _layers = AccountScopedDict()  # layer_name -> {"versions": [...], "next_version": int}
 _esms = AccountScopedDict()  # uuid -> esm dict
@@ -1452,7 +1497,7 @@ def _is_container_running(container) -> bool:
 
 
 def _kill_pool_entry(entry: dict) -> None:
-    """Stop + remove the container, clean its tmpdir."""
+    """Stop + remove the container, shut down its Runtime API server, clean its tmpdir."""
     container = entry.get("container")
     if container is not None:
         try:
@@ -1461,6 +1506,12 @@ def _kill_pool_entry(entry: dict) -> None:
             pass
         try:
             container.remove(force=True)
+        except Exception:
+            pass
+    server = entry.get("runtime_server")
+    if server is not None:
+        try:
+            server.shutdown()
         except Exception:
             pass
     tmpdir = entry.get("tmpdir")
@@ -2112,6 +2163,153 @@ def _spawn_lambda_container(config: dict, code_zip: bytes | None):
     return container, tmpdir
 
 
+def _spawn_image_runtime_container(config: dict) -> tuple:
+    """Start a warm Docker container for a PackageType=Image Lambda.
+
+    Starts a persistent Runtime API server, runs the image with
+    AWS_LAMBDA_RUNTIME_API pointing at it, then waits for the container
+    to call GET /next (signalling init complete) before returning.
+
+    Returns (container, runtime_server, invoke_queue, response_queue).
+    Caller registers these in the warm pool via _pool_register.
+    Raises RuntimeError if the container doesn't connect within 30 s.
+    """
+    client = _get_docker_client()
+    if client is None:
+        raise RuntimeError("Docker daemon unreachable")
+
+    image_uri = config.get("ImageUri", "")
+    if not image_uri:
+        raise ValueError("ImageUri is required for Image PackageType")
+
+    fn_name = config["FunctionName"]
+    timeout = int(config.get("Timeout", 30))
+    env_vars = (config.get("Environment") or {}).get("Variables") or {}
+    image_config = ((config.get("ImageConfigResponse") or {}).get("ImageConfig")
+                    or config.get("ImageConfig") or {})
+
+    # Pull image if needed
+    try:
+        client.images.get(image_uri)
+    except docker_lib.errors.ImageNotFound:
+        logger.info("Pulling Lambda image: %s", image_uri)
+        try:
+            client.images.pull(image_uri)
+        except Exception as exc:
+            raise RuntimeError(f"Failed to pull image {image_uri}: {exc}")
+
+    server, port, invoke_queue, response_queue, ready_event, _srv_state = _make_warm_runtime_api_server(
+        bind_host="0.0.0.0"
+    )
+    host_ip = _get_host_ip_for_container()
+
+    trace_epoch = format(int(time.time()), "08x")
+    rid_seed = new_uuid().replace("-", "")
+    container_env: dict[str, str] = {
+        "AWS_LAMBDA_RUNTIME_API": f"{host_ip}:{port}",
+        "AWS_DEFAULT_REGION": get_region(),
+        "AWS_REGION": get_region(),
+        "AWS_ACCESS_KEY_ID": os.environ.get("AWS_ACCESS_KEY_ID", "test"),
+        "AWS_SECRET_ACCESS_KEY": os.environ.get("AWS_SECRET_ACCESS_KEY", "test"),
+        "AWS_SESSION_TOKEN": os.environ.get("AWS_SESSION_TOKEN", ""),
+        "AWS_LAMBDA_FUNCTION_NAME": fn_name,
+        "AWS_LAMBDA_FUNCTION_VERSION": config.get("Version", "$LATEST"),
+        "AWS_LAMBDA_FUNCTION_MEMORY_SIZE": str(config.get("MemorySize", 128)),
+        "AWS_LAMBDA_LOG_GROUP_NAME": f"/aws/lambda/{fn_name}",
+        "AWS_LAMBDA_LOG_STREAM_NAME": rid_seed[:8],
+        "AWS_LAMBDA_INITIALIZATION_TYPE": "on-demand",
+        "_X_AMZN_TRACE_ID": f"Root=1-{trace_epoch}-{rid_seed[:24]};Sampled=0",
+        "_LAMBDA_FUNCTION_ARN": config.get("FunctionArn", ""),
+        "_LAMBDA_TIMEOUT": str(timeout),
+        "_HANDLER": config.get("Handler", ""),
+        "LAMBDA_TASK_ROOT": image_config.get("WorkingDirectory") or "/var/task",
+    }
+    container_env.update(env_vars)
+    endpoint = _normalize_endpoint_url(os.environ.get("AWS_ENDPOINT_URL", ""))
+    if not endpoint:
+        endpoint = _normalize_endpoint_url(env_vars.get("AWS_ENDPOINT_URL", ""))
+    if endpoint:
+        container_env["AWS_ENDPOINT_URL"] = endpoint
+
+    run_kwargs: dict = {
+        "image": image_uri,
+        "environment": container_env,
+        "detach": True,
+        "labels": {"ministack": "lambda"},
+    }
+    if image_config.get("EntryPoint"):
+        run_kwargs["entrypoint"] = image_config["EntryPoint"]
+    if image_config.get("Command"):
+        run_kwargs["command"] = image_config["Command"]
+    if image_config.get("WorkingDirectory"):
+        run_kwargs["working_dir"] = image_config["WorkingDirectory"]
+    lambda_network = LAMBDA_DOCKER_NETWORK
+    if not lambda_network:
+        auto_net, _ = _detect_own_network()
+        if auto_net:
+            lambda_network = auto_net
+    if lambda_network:
+        run_kwargs["network"] = lambda_network
+
+    try:
+        container = client.containers.run(**run_kwargs)
+    except Exception as exc:
+        try:
+            server.shutdown()
+        except Exception:
+            pass
+        raise RuntimeError(f"Failed to start Lambda container: {exc}")
+
+    # Wait for container to call GET /next — this is the init-complete signal.
+    # Debian/slim images installing awslambdaric at build time can take >30s on
+    # first cold start, so we poll in 5s increments up to 60s total and detect
+    # early container crashes (exit before calling /next).
+    init_timeout = 60
+    init_deadline = time.time() + init_timeout
+    while not ready_event.is_set():
+        remaining = init_deadline - time.time()
+        if remaining <= 0:
+            break
+        ready_event.wait(timeout=min(5, remaining))
+        if not ready_event.is_set() and not _is_container_running(container):
+            break
+
+    if not ready_event.is_set():
+        logs = ""
+        try:
+            logs = container.logs(tail=40).decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        try:
+            container.stop(timeout=2)
+            container.remove(force=True)
+        except Exception:
+            pass
+        try:
+            server.shutdown()
+        except Exception:
+            pass
+        msg = f"Lambda image {image_uri} did not connect to Runtime API within {init_timeout}s"
+        if logs:
+            msg += f"\nContainer logs:\n{logs}"
+        raise RuntimeError(msg)
+
+    if _srv_state.get("init_error"):
+        err = _srv_state["init_error"]
+        try:
+            container.stop(timeout=2)
+            container.remove(force=True)
+        except Exception:
+            pass
+        try:
+            server.shutdown()
+        except Exception:
+            pass
+        raise RuntimeError(f"Lambda image {image_uri} init error: {err}")
+
+    return container, server, invoke_queue, response_queue
+
+
 def _execute_function_docker(func: dict, event: dict) -> dict:
     """Execute a Lambda function inside a Docker container using AWS RIE.
 
@@ -2360,7 +2558,7 @@ def _execute_function(func: dict, event: dict) -> dict:
     if LAMBDA_STRICT:
         result = _execute_function_docker(func, event)
     elif config.get("PackageType") == "Image" and config.get("ImageUri"):
-        result = _execute_function_docker(func, event)
+        result = _execute_function_image_runtime(func, event)
     elif LAMBDA_EXECUTOR == "docker":
         result = _execute_function_docker(func, event)
     else:
@@ -2419,8 +2617,255 @@ def _execute_function_warm(func: dict, event: dict) -> dict:
         }
 
 
+def _make_runtime_api_server(
+    event_json: str, request_id: str, timeout: int, bind_host: str = "127.0.0.1"
+) -> tuple:
+    """Start a Lambda Runtime API HTTP server on a random port.
+
+    Returns (server, port, response_received, result_holder, init_time_holder).
+    The server runs in a daemon thread; caller must call server.shutdown().
+    init_time_holder['init_duration_ms'] is set on the first GET /next request.
+    """
+    import http.server
+    import socketserver
+
+    result_holder: dict = {"response": None, "error": None}
+    response_received = threading.Event()
+    server_ready = threading.Event()
+    init_time_holder: dict = {"first_next_at": None, "init_duration_ms": None}
+    _server_start = time.time()
+
+    class RuntimeAPIHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def _read_body(self):
+            transfer_encoding = self.headers.get("Transfer-Encoding", "")
+            if "chunked" in transfer_encoding.lower():
+                chunks = []
+                while True:
+                    line = self.rfile.readline().strip()
+                    chunk_size = int(line, 16)
+                    if chunk_size == 0:
+                        self.rfile.readline()
+                        break
+                    chunks.append(self.rfile.read(chunk_size))
+                    self.rfile.readline()
+                return b"".join(chunks)
+            content_length = int(self.headers.get("Content-Length", 0))
+            return self.rfile.read(content_length) if content_length else b""
+
+        def do_GET(self):
+            if "/runtime/invocation/next" in self.path:
+                if init_time_holder["first_next_at"] is None:
+                    now = time.time()
+                    init_time_holder["first_next_at"] = now
+                    init_time_holder["init_duration_ms"] = (now - _server_start) * 1000
+                self.send_response(200)
+                self.send_header("Lambda-Runtime-Aws-Request-Id", request_id)
+                self.send_header("Lambda-Runtime-Deadline-Ms",
+                                 str(int((time.time() + timeout) * 1000)))
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(event_json.encode())
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def do_POST(self):
+            body = self._read_body()
+            if (f"/runtime/invocation/{request_id}/response" in self.path):
+                try:
+                    result_holder["response"] = json.loads(body)
+                except json.JSONDecodeError:
+                    result_holder["response"] = body.decode("utf-8", errors="replace")
+                self.send_response(202)
+                self.end_headers()
+                response_received.set()
+            elif (f"/runtime/invocation/{request_id}/error" in self.path
+                  or "/runtime/init/error" in self.path):
+                try:
+                    result_holder["error"] = json.loads(body)
+                except json.JSONDecodeError:
+                    result_holder["error"] = body.decode("utf-8", errors="replace")
+                self.send_response(202)
+                self.end_headers()
+                response_received.set()
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+    class _QuietTCPServer(socketserver.TCPServer):
+        allow_reuse_address = True
+
+        def handle_error(self, request, client_address):
+            import sys
+            _, exc, _ = sys.exc_info()
+            if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+                return
+            super().handle_error(request, client_address)
+
+    server = _QuietTCPServer((bind_host, 0), RuntimeAPIHandler)
+    port = server.server_address[1]
+
+    def _serve():
+        server_ready.set()
+        server.serve_forever()
+
+    threading.Thread(target=_serve, daemon=True).start()
+    server_ready.wait(timeout=5)
+    return server, port, response_received, result_holder, init_time_holder
+
+
+def _make_warm_runtime_api_server(bind_host: str = "0.0.0.0") -> tuple:
+    """Persistent Lambda Runtime API server for warm container reuse.
+
+    Returns (server, port, invoke_queue, response_queue, ready_event).
+
+    Protocol (queue-based rendezvous):
+      - Container calls GET /next  → blocks on invoke_queue.get(); fires ready_event on first call
+      - Invoker calls invoke_queue.put((event_json, request_id, timeout)) to send an event
+      - Container posts response   → response_queue.put({"response": ..., "error": ...})
+      - Invoker reads response_queue.get(timeout=...) to collect the result
+    Single-threaded server is safe: container and invoker never call the API concurrently.
+    """
+    import http.server
+    import socketserver
+    import queue as _queue
+
+    invoke_queue:   _queue.Queue = _queue.Queue()  # (event_json, request_id, timeout) → container
+    response_queue: _queue.Queue = _queue.Queue()  # {"response", "error"} → invoker
+    ready_event = threading.Event()
+    _state: dict = {"first_next": False, "current_rid": None, "init_error": None}
+
+    class _WarmRuntimeAPIHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _read_body(self):
+            te = self.headers.get("Transfer-Encoding", "")
+            if "chunked" in te.lower():
+                chunks = []
+                while True:
+                    line = self.rfile.readline().strip()
+                    size = int(line, 16)
+                    if size == 0:
+                        self.rfile.readline()
+                        break
+                    chunks.append(self.rfile.read(size))
+                    self.rfile.readline()
+                return b"".join(chunks)
+            n = int(self.headers.get("Content-Length", 0))
+            return self.rfile.read(n) if n else b""
+
+        def do_GET(self):
+            if "/runtime/invocation/next" not in self.path:
+                self.send_response(404)
+                self.end_headers()
+                return
+            if not _state["first_next"]:
+                _state["first_next"] = True
+                ready_event.set()
+            # Block until the invoker sends an event (warm wait)
+            event_json, request_id, timeout = invoke_queue.get()
+            _state["current_rid"] = request_id
+            self.send_response(200)
+            self.send_header("Lambda-Runtime-Aws-Request-Id", request_id)
+            self.send_header("Lambda-Runtime-Deadline-Ms",
+                             str(int((time.time() + timeout) * 1000)))
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(event_json.encode())
+
+        def do_POST(self):
+            body = self._read_body()
+            rid = _state["current_rid"]
+            if "/runtime/init/error" in self.path:
+                try:
+                    err = json.loads(body)
+                except json.JSONDecodeError:
+                    err = body.decode("utf-8", errors="replace")
+                _state["init_error"] = err
+                ready_event.set()
+                self.send_response(202)
+                self.end_headers()
+            elif rid and f"/runtime/invocation/{rid}/error" in self.path:
+                try:
+                    err = json.loads(body)
+                except json.JSONDecodeError:
+                    err = body.decode("utf-8", errors="replace")
+                response_queue.put({"response": None, "error": err})
+                self.send_response(202)
+                self.end_headers()
+            elif rid and f"/runtime/invocation/{rid}/response" in self.path:
+                try:
+                    result = json.loads(body)
+                except json.JSONDecodeError:
+                    result = body.decode("utf-8", errors="replace")
+                response_queue.put({"response": result, "error": None})
+                self.send_response(202)
+                self.end_headers()
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+    class _QuietTCPServer(socketserver.TCPServer):
+        allow_reuse_address = True
+
+        def handle_error(self, request, client_address):
+            import sys
+            _, exc, _ = sys.exc_info()
+            if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+                return
+            super().handle_error(request, client_address)
+
+    server = _QuietTCPServer((bind_host, 0), _WarmRuntimeAPIHandler)
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, port, invoke_queue, response_queue, ready_event, _state
+
+
+def _get_host_ip_for_container() -> str:
+    """Return the IP address that Docker containers can use to reach this process.
+
+    - Explicit LAMBDA_DOCKER_NETWORK: find our IP on that network.
+    - In a container (compose/DinD): use auto-detected network IP via _detect_own_network().
+    - On the host: use the Docker bridge gateway (host IP on bridge).
+    """
+    client = _get_docker_client()
+
+    if LAMBDA_DOCKER_NETWORK and client:
+        try:
+            net = client.networks.get(LAMBDA_DOCKER_NETWORK)
+            our_hostname = os.uname().nodename
+            for cinfo in net.attrs.get("Containers", {}).values():
+                if our_hostname in cinfo.get("Name", ""):
+                    addr = cinfo.get("IPv4Address", "")
+                    if addr:
+                        return addr.split("/")[0]
+        except Exception:
+            pass
+
+    _, our_ip = _detect_own_network()
+    if our_ip:
+        return our_ip
+
+    # Running on the host: Lambda containers reach us via the bridge gateway
+    if client:
+        try:
+            net = client.networks.get("bridge")
+            for cfg in net.attrs.get("IPAM", {}).get("Config", []):
+                gw = cfg.get("Gateway", "")
+                if gw:
+                    return gw
+        except Exception:
+            pass
+
+    return "172.17.0.1"
+
+
 def _execute_function_provided(func: dict, event: dict) -> dict:
-    """Execute a provided-runtime Lambda (Go/Rust binary) via a minimal Lambda Runtime API."""
+    """Execute a provided-runtime Lambda (Go/Rust binary) via the Lambda Runtime API."""
     config = func.get("config") or func
     code_zip = func.get("code_zip")
     if not code_zip:
@@ -2430,10 +2875,7 @@ def _execute_function_provided(func: dict, event: dict) -> dict:
     env_vars = config.get("Environment", {}).get("Variables", {})
 
     try:
-        import http.server
-        import socketserver
         with tempfile.TemporaryDirectory() as tmpdir:
-            # Extract bootstrap binary
             zip_path = os.path.join(tmpdir, "code.zip")
             with open(zip_path, "wb") as f:
                 f.write(code_zip)
@@ -2447,102 +2889,12 @@ def _execute_function_provided(func: dict, event: dict) -> dict:
                 return {"body": {"statusCode": 200, "body": "Mock response - no bootstrap binary found"}}
             os.chmod(bootstrap_path, 0o755)
 
-            # Shared state for the Runtime API
-            result_holder = {"response": None, "error": None}
-            event_json = json.dumps(event)
             request_id = new_uuid()
-            event_served = threading.Event()
-            response_received = threading.Event()
-            server_ready = threading.Event()
-
-            class RuntimeAPIHandler(http.server.BaseHTTPRequestHandler):
-                def log_message(self, format, *args):
-                    pass  # Suppress logs
-
-                def _read_body(self):
-                    """Read request body, handling both Content-Length and chunked transfer encoding."""
-                    transfer_encoding = self.headers.get("Transfer-Encoding", "")
-                    if "chunked" in transfer_encoding.lower():
-                        chunks = []
-                        while True:
-                            line = self.rfile.readline().strip()
-                            chunk_size = int(line, 16)
-                            if chunk_size == 0:
-                                self.rfile.readline()  # trailing CRLF
-                                break
-                            chunks.append(self.rfile.read(chunk_size))
-                            self.rfile.readline()  # trailing CRLF
-                        return b"".join(chunks)
-                    content_length = int(self.headers.get("Content-Length", 0))
-                    return self.rfile.read(content_length) if content_length else b""
-
-                def do_GET(self):
-                    # GET /2018-06-01/runtime/invocation/next
-                    if "/runtime/invocation/next" in self.path:
-                        self.send_response(200)
-                        self.send_header("Lambda-Runtime-Aws-Request-Id", request_id)
-                        self.send_header("Lambda-Runtime-Deadline-Ms",
-                                         str(int((time.time() + timeout) * 1000)))
-                        self.send_header("Content-Type", "application/json")
-                        self.end_headers()
-                        self.wfile.write(event_json.encode())
-                        event_served.set()
-                    else:
-                        self.send_response(404)
-                        self.end_headers()
-
-                def do_POST(self):
-                    body = self._read_body()
-                    if f"/runtime/invocation/{request_id}/response" in self.path:
-                        try:
-                            result_holder["response"] = json.loads(body)
-                        except json.JSONDecodeError:
-                            result_holder["response"] = body.decode("utf-8", errors="replace")
-                        self.send_response(202)
-                        self.end_headers()
-                        response_received.set()
-                    elif f"/runtime/invocation/{request_id}/error" in self.path:
-                        try:
-                            result_holder["error"] = json.loads(body)
-                        except json.JSONDecodeError:
-                            result_holder["error"] = body.decode("utf-8", errors="replace")
-                        self.send_response(202)
-                        self.end_headers()
-                        response_received.set()
-                    elif "/runtime/init/error" in self.path:
-                        try:
-                            result_holder["error"] = json.loads(body)
-                        except json.JSONDecodeError:
-                            result_holder["error"] = body.decode("utf-8", errors="replace")
-                        self.send_response(202)
-                        self.end_headers()
-                        response_received.set()
-                    else:
-                        self.send_response(404)
-                        self.end_headers()
-
-            # Bind to port 0 — OS assigns a free port atomically, no race window
-            class _QuietTCPServer(socketserver.TCPServer):
-                def handle_error(self, request, client_address):
-                    import sys
-                    _, exc, _ = sys.exc_info()
-                    if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
-                        return
-                    super().handle_error(request, client_address)
-
-            server = _QuietTCPServer(("127.0.0.1", 0), RuntimeAPIHandler)
-            port = server.server_address[1]
-
-            def _serve():
-                server_ready.set()
-                server.serve_forever()
-
-            server_thread = threading.Thread(target=_serve, daemon=True)
-            server_thread.start()
-            server_ready.wait(timeout=5)
+            server, port, response_received, result_holder, _ = _make_runtime_api_server(
+                json.dumps(event), request_id, timeout
+            )
 
             try:
-                # Build environment for the Lambda binary
                 proc_env = dict(os.environ)
                 proc_env.update({
                     "AWS_LAMBDA_RUNTIME_API": f"127.0.0.1:{port}",
@@ -2555,11 +2907,7 @@ def _execute_function_provided(func: dict, event: dict) -> dict:
                     "_HANDLER": config.get("Handler", "bootstrap"),
                 })
                 proc_env.update(env_vars)
-                # Override AWS_ENDPOINT_URL *after* function env vars so
-                # Lambda binaries always call back to this MiniStack
-                # instance.  Function-level env vars may carry the
-                # host-mapped URL which is unreachable from inside the
-                # container.
+                # Override after function env vars so ministack URL is always used
                 endpoint = os.environ.get("AWS_ENDPOINT_URL", "")
                 if not endpoint:
                     hostname = os.environ.get("LOCALSTACK_HOSTNAME", "")
@@ -2581,7 +2929,8 @@ def _execute_function_provided(func: dict, event: dict) -> dict:
                     try:
                         _, stderr_out = proc.communicate(timeout=5)
                         if stderr_out:
-                            logger.info("Lambda %s stderr: %s", config.get("FunctionName", "?"), stderr_out.decode("utf-8", errors="replace")[:500])
+                            logger.info("Lambda %s stderr: %s", config.get("FunctionName", "?"),
+                                        stderr_out.decode("utf-8", errors="replace")[:500])
                     except Exception:
                         pass
                     if result_holder["error"]:
@@ -2601,6 +2950,108 @@ def _execute_function_provided(func: dict, event: dict) -> dict:
     except Exception as e:
         logger.error("provided runtime execution error: %s", e)
         return {"body": {"errorMessage": str(e), "errorType": type(e).__name__}, "error": True}
+
+
+def _execute_function_image_runtime(func: dict, event: dict) -> dict:
+    """Execute a PackageType=Image Lambda via a warm Runtime API container pool.
+
+    Each pool slot has a persistent HTTP Runtime API server; the container loops
+    on GET /next between invocations. On cold start we wait for the container's
+    first /next call (init-complete signal) before marking it warm.
+    Reuses the existing _warm_pool machinery for concurrency, TTL eviction, and reset.
+    """
+    import queue as _queue
+
+    config = func.get("config") or func
+    image_uri = config.get("ImageUri", "")
+    fn_name = config["FunctionName"]
+    timeout = int(config.get("Timeout", 30))
+
+    if not _docker_available:
+        return {"body": {"errorMessage": "Docker is required to invoke Image-type Lambda functions",
+                         "errorType": "Runtime.DockerUnavailable"}, "error": True}
+    if _get_docker_client() is None:
+        return {"body": {"errorMessage": "Cannot connect to Docker",
+                         "errorType": "Runtime.DockerError"}, "error": True}
+    if not image_uri:
+        return {"body": {"errorMessage": "ImageUri is required for Image PackageType",
+                         "errorType": "Runtime.InvalidConfig"}, "error": True}
+
+    reserved = func.get("concurrency")
+    if isinstance(reserved, dict):
+        reserved = reserved.get("ReservedConcurrentExecutions")
+    max_conc = int(reserved) if reserved else None
+
+    _ensure_reaper_thread()
+    key = _warm_pool_key(fn_name, config)
+
+    entry = None
+    wait_deadline = time.time() + 5
+    while True:
+        entry, reason = _pool_acquire(key, max_conc)
+        if entry is not None:
+            break
+        if reason == "spawn":
+            try:
+                container, server, invoke_q, response_q = _spawn_image_runtime_container(config)
+            except Exception as exc:
+                logger.error("Lambda %s image spawn error: %s", fn_name, exc)
+                return {"body": {"errorMessage": str(exc),
+                                 "errorType": type(exc).__name__}, "error": True, "log": ""}
+            entry = _pool_register(key, container, None)
+            entry["runtime_server"] = server
+            entry["invoke_queue"] = invoke_q
+            entry["response_queue"] = response_q
+            logger.info("Lambda %s: cold-start image container added to pool", fn_name)
+            break
+        if reason == "func_cap":
+            return _throttle_response(
+                reason_code="ReservedFunctionConcurrentInvocationLimitExceeded",
+                msg=f"Rate Exceeded: function {fn_name} at ReservedConcurrentExecutions={max_conc}",
+            )
+        if time.time() >= wait_deadline:
+            return _throttle_response(
+                reason_code="ConcurrentInvocationLimitExceeded",
+                msg=f"Rate Exceeded: account concurrency cap {_ACCOUNT_CONCURRENCY_CAP} reached",
+            )
+        time.sleep(0.05)
+
+    try:
+        request_id = new_uuid()
+        entry["invoke_queue"].put((json.dumps(event), request_id, timeout))
+        try:
+            result = entry["response_queue"].get(timeout=timeout + 5)
+        except _queue.Empty:
+            if not _is_container_running(entry["container"]):
+                _pool_remove(entry)
+                entry = None
+                return {"body": {"errorMessage": "Lambda container exited unexpectedly",
+                                 "errorType": "Runtime.ExitError"}, "error": True, "log": ""}
+            _pool_remove(entry)
+            entry = None
+            return {"body": {"errorMessage": f"Task timed out after {timeout}.00 seconds",
+                             "errorType": "Runtime.ExitError"}, "error": True, "log": ""}
+
+        try:
+            logs = entry["container"].logs(stdout=True, stderr=True).decode("utf-8", errors="replace").strip()
+        except Exception:
+            logs = ""
+
+        if not _is_container_running(entry["container"]):
+            _pool_remove(entry)
+            entry = None
+
+        if result.get("error"):
+            err = result["error"]
+            if isinstance(err, dict):
+                return {"body": err, "error": True, "log": logs}
+            return {"body": {"errorMessage": str(err), "errorType": "Runtime.HandlerError"},
+                    "error": True, "log": logs}
+        return {"body": result["response"], "log": logs}
+
+    finally:
+        if entry is not None:
+            _pool_release(entry)
 
 
 def _execute_function_local(func: dict, event: dict) -> dict:

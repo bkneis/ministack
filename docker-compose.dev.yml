@@ -1,0 +1,5 @@
+services:
+  ministack:
+    build: .
+    image: ministack:dev
+    container_name: ministack-dev

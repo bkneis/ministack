@@ -1610,6 +1610,243 @@ def test_lambda_provided_runtime_docker_invoke(lam):
         lam.delete_function(FunctionName=func_name)
 
 
+@pytest.mark.serial
+def test_lambda_docker_image_aws_base(lam):
+    """Invoke a PackageType=Image Lambda using the AWS base Python image.
+
+    The AWS base image includes both the RIC and RIE. When started with
+    AWS_LAMBDA_RUNTIME_API set, its entrypoint skips RIE and connects to
+    MiniStack's Runtime API directly.
+    """
+    try:
+        import docker as _docker_sdk
+        client = _docker_sdk.from_env()
+        client.ping()
+    except Exception:
+        pytest.skip("Docker daemon not available")
+
+    import tempfile, os as _os
+
+    handler_code = (
+        "def handler(event, context):\n"
+        "    return {'aws_base': True, 'echo': event.get('ping')}\n"
+    )
+    dockerfile = (
+        "FROM public.ecr.aws/lambda/python:3.12\n"
+        "COPY index.py ${LAMBDA_TASK_ROOT}/index.py\n"
+        'CMD ["index.handler"]\n'
+    )
+    image_tag = f"ministack-test-aws-base-{_uuid_mod.uuid4().hex[:8]}"
+    with tempfile.TemporaryDirectory() as tmpdir:
+        with open(_os.path.join(tmpdir, "Dockerfile"), "w") as f:
+            f.write(dockerfile)
+        with open(_os.path.join(tmpdir, "index.py"), "w") as f:
+            f.write(handler_code)
+        client.images.build(path=tmpdir, tag=image_tag, rm=True)
+
+    func_name = f"img-aws-base-{_uuid_mod.uuid4().hex[:8]}"
+    try:
+        lam.create_function(
+            FunctionName=func_name,
+            PackageType="Image",
+            Code={"ImageUri": image_tag},
+            Role="arn:aws:iam::000000000000:role/test",
+            Timeout=30,
+        )
+        resp = lam.invoke(FunctionName=func_name, Payload=json.dumps({"ping": "pong"}))
+        payload = json.loads(resp["Payload"].read())
+        assert payload.get("aws_base") is True
+        assert payload.get("echo") == "pong"
+    finally:
+        lam.delete_function(FunctionName=func_name)
+        try:
+            client.images.remove(image_tag, force=True)
+        except Exception:
+            pass
+
+
+@pytest.mark.serial
+def test_lambda_docker_image_debian_ric_only(lam):
+    """Invoke a PackageType=Image Lambda using a Debian image with only awslambdaric (no RIE).
+
+    This is the key correctness test: the container has no RIE, so it can only run
+    via MiniStack's Lambda Runtime API server. Proves the new execution path end-to-end.
+    """
+    try:
+        import docker as _docker_sdk
+        client = _docker_sdk.from_env()
+        client.ping()
+    except Exception:
+        pytest.skip("Docker daemon not available")
+
+    import tempfile, os as _os
+
+    handler_code = (
+        "def handler(event, context):\n"
+        "    return {'debian': True, 'echo': event.get('ping')}\n"
+    )
+    dockerfile = (
+        "FROM debian:bookworm-slim\n"
+        "RUN apt-get update -qq && apt-get install -y -qq python3 python3-pip\n"
+        "RUN pip3 install --quiet awslambdaric\n"
+        "COPY index.py /var/task/index.py\n"
+        'CMD ["python3", "-m", "awslambdaric", "index.handler"]\n'
+    )
+    image_tag = f"ministack-test-debian-ric-{_uuid_mod.uuid4().hex[:8]}"
+    with tempfile.TemporaryDirectory() as tmpdir:
+        with open(_os.path.join(tmpdir, "Dockerfile"), "w") as f:
+            f.write(dockerfile)
+        with open(_os.path.join(tmpdir, "index.py"), "w") as f:
+            f.write(handler_code)
+        client.images.build(path=tmpdir, tag=image_tag, rm=True)
+
+    func_name = f"img-debian-{_uuid_mod.uuid4().hex[:8]}"
+    try:
+        lam.create_function(
+            FunctionName=func_name,
+            PackageType="Image",
+            Code={"ImageUri": image_tag},
+            Role="arn:aws:iam::000000000000:role/test",
+            Timeout=60,
+        )
+        resp = lam.invoke(FunctionName=func_name, Payload=json.dumps({"ping": "hello"}))
+        payload = json.loads(resp["Payload"].read())
+        assert payload.get("debian") is True
+        assert payload.get("echo") == "hello"
+    finally:
+        lam.delete_function(FunctionName=func_name)
+        try:
+            client.images.remove(image_tag, force=True)
+        except Exception:
+            pass
+
+
+@pytest.mark.serial
+def test_lambda_docker_image_warm_start(lam):
+    """Second invocation of the same Image Lambda reuses the warm container.
+
+    The handler uses a module-level counter that increments on each call.
+    If the container is truly reused (warm start), the second invocation returns 2.
+    A cold-start-per-invocation implementation would always return 1.
+    """
+    try:
+        import docker as _docker_sdk
+        client = _docker_sdk.from_env()
+        client.ping()
+    except Exception:
+        pytest.skip("Docker daemon not available")
+
+    import tempfile, os as _os
+
+    handler_code = (
+        "import os\n"
+        "_count = 0\n"
+        "def handler(event, context):\n"
+        "    global _count\n"
+        "    _count += 1\n"
+        "    return {'count': _count}\n"
+    )
+    dockerfile = (
+        "FROM python:3.12-slim\n"
+        "RUN pip install --quiet awslambdaric\n"
+        "COPY index.py /var/task/index.py\n"
+        'CMD ["python3", "-m", "awslambdaric", "index.handler"]\n'
+    )
+    image_tag = f"ministack-test-warmstart-{_uuid_mod.uuid4().hex[:8]}"
+    with tempfile.TemporaryDirectory() as tmpdir:
+        with open(_os.path.join(tmpdir, "Dockerfile"), "w") as f:
+            f.write(dockerfile)
+        with open(_os.path.join(tmpdir, "index.py"), "w") as f:
+            f.write(handler_code)
+        client.images.build(path=tmpdir, tag=image_tag, rm=True)
+
+    func_name = f"img-warm-{_uuid_mod.uuid4().hex[:8]}"
+    try:
+        lam.create_function(
+            FunctionName=func_name,
+            PackageType="Image",
+            Code={"ImageUri": image_tag},
+            Role="arn:aws:iam::000000000000:role/test",
+            Timeout=30,
+        )
+        r1 = json.loads(lam.invoke(FunctionName=func_name, Payload=json.dumps({}))["Payload"].read())
+        r2 = json.loads(lam.invoke(FunctionName=func_name, Payload=json.dumps({}))["Payload"].read())
+        assert r1.get("count") == 1, f"first invocation should return count=1, got {r1}"
+        assert r2.get("count") == 2, f"second invocation should return count=2 (warm), got {r2}"
+    finally:
+        lam.delete_function(FunctionName=func_name)
+        try:
+            client.images.remove(image_tag, force=True)
+        except Exception:
+            pass
+
+
+@pytest.mark.serial
+def test_lambda_docker_image_concurrent(lam):
+    """Concurrent invocations each get their own container from the pool."""
+    try:
+        import docker as _docker_sdk
+        client = _docker_sdk.from_env()
+        client.ping()
+    except Exception:
+        pytest.skip("Docker daemon not available")
+
+    import tempfile, os as _os, threading as _threading
+
+    handler_code = (
+        "import time\n"
+        "def handler(event, context):\n"
+        "    time.sleep(event.get('sleep', 0))\n"
+        "    return {'n': event.get('n')}\n"
+    )
+    dockerfile = (
+        "FROM python:3.12-slim\n"
+        "RUN pip install --quiet awslambdaric\n"
+        "COPY index.py /var/task/index.py\n"
+        'CMD ["python3", "-m", "awslambdaric", "index.handler"]\n'
+    )
+    image_tag = f"ministack-test-concurrent-{_uuid_mod.uuid4().hex[:8]}"
+    with tempfile.TemporaryDirectory() as tmpdir:
+        with open(_os.path.join(tmpdir, "Dockerfile"), "w") as f:
+            f.write(dockerfile)
+        with open(_os.path.join(tmpdir, "index.py"), "w") as f:
+            f.write(handler_code)
+        client.images.build(path=tmpdir, tag=image_tag, rm=True)
+
+    func_name = f"img-concurrent-{_uuid_mod.uuid4().hex[:8]}"
+    results = []
+    errors = []
+
+    def _invoke(n):
+        try:
+            resp = lam.invoke(FunctionName=func_name, Payload=json.dumps({"n": n, "sleep": 1}))
+            results.append(json.loads(resp["Payload"].read()))
+        except Exception as exc:
+            errors.append(str(exc))
+
+    try:
+        lam.create_function(
+            FunctionName=func_name,
+            PackageType="Image",
+            Code={"ImageUri": image_tag},
+            Role="arn:aws:iam::000000000000:role/test",
+            Timeout=30,
+        )
+        threads = [_threading.Thread(target=_invoke, args=(i,)) for i in range(3)]
+        for t in threads: t.start()
+        for t in threads: t.join(timeout=60)
+
+        assert not errors, f"concurrent invocation errors: {errors}"
+        assert len(results) == 3, f"expected 3 results, got {len(results)}"
+        assert {r["n"] for r in results} == {0, 1, 2}
+    finally:
+        lam.delete_function(FunctionName=func_name)
+        try:
+            client.images.remove(image_tag, force=True)
+        except Exception:
+            pass
+
+
 def test_apigwv2_nodejs_lambda_proxy(lam, apigw):
     """API Gateway v2 HTTP API should invoke Node.js Lambda via warm worker, not return mock."""
     import urllib.request as _urlreq
