@@ -1182,6 +1182,7 @@ def _delete_function(name: str, query_params: dict):
     else:
         del _functions[name]
         invalidate_worker(name)
+        _pool_evict_function(name)
     return 204, {}, b""
 
 
@@ -1227,6 +1228,7 @@ def _update_code(name: str, data: dict):
 
     # Invalidate only the old $LATEST worker — published version workers stay alive
     invalidate_worker(name, qualifier="$LATEST")
+    _pool_evict_function(name)
     _schedule_state_transition(name, _LAMBDA_STATE_TRANSITION_DELAY)
 
     if data.get("Publish"):
@@ -1508,6 +1510,12 @@ def _kill_pool_entry(entry: dict) -> None:
             container.remove(force=True)
         except Exception:
             pass
+    invoke_q = entry.get("invoke_queue")
+    if invoke_q is not None:
+        try:
+            invoke_q.put(None)
+        except Exception:
+            pass
     server = entry.get("runtime_server")
     if server is not None:
         try:
@@ -1604,6 +1612,19 @@ def _pool_evict_idle() -> None:
                 _warm_pool[key] = keep
             else:
                 _warm_pool.pop(key, None)
+    for e in to_kill:
+        _kill_pool_entry(e)
+
+
+def _pool_evict_function(func_name: str) -> None:
+    """Kill all pooled containers for a function (any package type / code version)."""
+    acct = get_account_id()
+    prefix = f"{acct}:{func_name}:"
+    to_kill: list[dict] = []
+    with _warm_pool_lock:
+        for key in list(_warm_pool):
+            if key.startswith(prefix):
+                to_kill.extend(_warm_pool.pop(key))
     for e in to_kill:
         _kill_pool_entry(e)
 
@@ -2618,7 +2639,8 @@ def _execute_function_warm(func: dict, event: dict) -> dict:
 
 
 def _make_runtime_api_server(
-    event_json: str, request_id: str, timeout: int, bind_host: str = "127.0.0.1"
+    event_json: str, request_id: str, timeout: int, bind_host: str = "127.0.0.1",
+    trace_id: str = "", func_arn: str = "",
 ) -> tuple:
     """Start a Lambda Runtime API HTTP server on a random port.
 
@@ -2665,6 +2687,10 @@ def _make_runtime_api_server(
                 self.send_header("Lambda-Runtime-Aws-Request-Id", request_id)
                 self.send_header("Lambda-Runtime-Deadline-Ms",
                                  str(int((time.time() + timeout) * 1000)))
+                if trace_id:
+                    self.send_header("Lambda-Runtime-Trace-Id", trace_id)
+                if func_arn:
+                    self.send_header("Lambda-Runtime-Invoked-Function-Arn", func_arn)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
                 self.wfile.write(event_json.encode())
@@ -2724,7 +2750,7 @@ def _make_warm_runtime_api_server(bind_host: str = "0.0.0.0") -> tuple:
 
     Protocol (queue-based rendezvous):
       - Container calls GET /next  → blocks on invoke_queue.get(); fires ready_event on first call
-      - Invoker calls invoke_queue.put((event_json, request_id, timeout)) to send an event
+      - Invoker calls invoke_queue.put((event_json, request_id, timeout, trace_id, func_arn))
       - Container posts response   → response_queue.put({"response": ..., "error": ...})
       - Invoker reads response_queue.get(timeout=...) to collect the result
     Single-threaded server is safe: container and invoker never call the API concurrently.
@@ -2767,12 +2793,19 @@ def _make_warm_runtime_api_server(bind_host: str = "0.0.0.0") -> tuple:
                 _state["first_next"] = True
                 ready_event.set()
             # Block until the invoker sends an event (warm wait)
-            event_json, request_id, timeout = invoke_queue.get()
+            item = invoke_queue.get()
+            if item is None:
+                self.send_response(500)
+                self.end_headers()
+                return
+            event_json, request_id, timeout, trace_id, func_arn = item
             _state["current_rid"] = request_id
             self.send_response(200)
             self.send_header("Lambda-Runtime-Aws-Request-Id", request_id)
             self.send_header("Lambda-Runtime-Deadline-Ms",
                              str(int((time.time() + timeout) * 1000)))
+            self.send_header("Lambda-Runtime-Trace-Id", trace_id)
+            self.send_header("Lambda-Runtime-Invoked-Function-Arn", func_arn)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(event_json.encode())
@@ -2890,8 +2923,12 @@ def _execute_function_provided(func: dict, event: dict) -> dict:
             os.chmod(bootstrap_path, 0o755)
 
             request_id = new_uuid()
+            trace_epoch = format(int(time.time()), "08x")
+            trace_seed = request_id.replace("-", "")
+            rid_trace_id = f"Root=1-{trace_epoch}-{trace_seed[:24]};Sampled=0"
             server, port, response_received, result_holder, _ = _make_runtime_api_server(
-                json.dumps(event), request_id, timeout
+                json.dumps(event), request_id, timeout,
+                trace_id=rid_trace_id, func_arn=config.get("FunctionArn", ""),
             )
 
             try:
@@ -3018,7 +3055,11 @@ def _execute_function_image_runtime(func: dict, event: dict) -> dict:
 
     try:
         request_id = new_uuid()
-        entry["invoke_queue"].put((json.dumps(event), request_id, timeout))
+        trace_epoch = format(int(time.time()), "08x")
+        trace_seed = request_id.replace("-", "")
+        trace_id = f"Root=1-{trace_epoch}-{trace_seed[:24]};Sampled=0"
+        func_arn = config.get("FunctionArn", "")
+        entry["invoke_queue"].put((json.dumps(event), request_id, timeout, trace_id, func_arn))
         try:
             result = entry["response_queue"].get(timeout=timeout + 5)
         except _queue.Empty:

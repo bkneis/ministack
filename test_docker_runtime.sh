@@ -35,6 +35,17 @@ _pass()    { echo "  PASS: $1"; PASS=$((PASS+1)); }
 _fail()    { echo "  FAIL: $1"; FAIL=$((FAIL+1)); }
 _section() { echo; echo "=== $1 ==="; }
 
+# Clean up Lambda containers spawned by ministack on exit
+_cleanup_lambda_containers() {
+  local ids
+  ids=$(docker ps -q --filter "label=ministack=lambda" 2>/dev/null)
+  if [ -n "$ids" ]; then
+    echo "Cleaning up Lambda containers..."
+    docker rm -f $ids >/dev/null 2>&1 || true
+  fi
+}
+trap _cleanup_lambda_containers EXIT
+
 # ── Build local dev image ──────────────────────────────────────────────────────
 
 _section "Build ministack:dev"
