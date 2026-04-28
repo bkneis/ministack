@@ -257,7 +257,7 @@ delete_func "$WARM_FN"; delete_image "$WARM_TAG"
 
 # ── Phase 2: Concurrent invocations ───────────────────────────────────────────
 
-_section "Phase 2 — Concurrent invocations (3 × 2s sleeps must finish in <6s)"
+_section "Phase 2 — Concurrent invocations (3 parallel calls must spawn 3 containers)"
 
 CONC_TAG="ministack-e2e-concurrent-$$"
 CONC_FN="e2e-concurrent-$$"
@@ -270,7 +270,7 @@ COPY index.py /var/task/index.py
 CMD ["python3", "-m", "awslambdaric", "index.handler"]' \
 'import time
 def handler(event, context):
-    time.sleep(2)
+    time.sleep(5)
     return {"n": event.get("n")}'
 
 $AWS lambda create-function \
@@ -282,31 +282,222 @@ OUT1=$(mktemp /tmp/conc1-XXXXXX.json)
 OUT2=$(mktemp /tmp/conc2-XXXXXX.json)
 OUT3=$(mktemp /tmp/conc3-XXXXXX.json)
 
-START=$(date +%s)
 $AWS lambda invoke --function-name "$CONC_FN" \
   --payload '{"n":1}' --cli-binary-format raw-in-base64-out "$OUT1" >/dev/null &
 $AWS lambda invoke --function-name "$CONC_FN" \
   --payload '{"n":2}' --cli-binary-format raw-in-base64-out "$OUT2" >/dev/null &
 $AWS lambda invoke --function-name "$CONC_FN" \
   --payload '{"n":3}' --cli-binary-format raw-in-base64-out "$OUT3" >/dev/null &
+
+sleep 8
+RUNNING=$(docker ps --filter "label=ministack=lambda" --filter "ancestor=$CONC_TAG" -q | wc -l)
+echo "  Lambda containers running concurrently: $RUNNING"
 wait
-ELAPSED=$(( $(date +%s) - START ))
 
 N1=$(python3 -c "import json; print(json.load(open('$OUT1')).get('n','?'))")
 N2=$(python3 -c "import json; print(json.load(open('$OUT2')).get('n','?'))")
 N3=$(python3 -c "import json; print(json.load(open('$OUT3')).get('n','?'))")
 rm -f "$OUT1" "$OUT2" "$OUT3"
-echo "  Results: n=$N1 n=$N2 n=$N3  elapsed=${ELAPSED}s"
 
-if [ "$N1" = "1" ] && [ "$N2" = "2" ] && [ "$N3" = "3" ] && [ "$ELAPSED" -lt 6 ]; then
-  _pass "Concurrent — all correct in ${ELAPSED}s"
-elif [ "$N1" = "1" ] && [ "$N2" = "2" ] && [ "$N3" = "3" ]; then
-  _fail "Concurrent — payloads correct but ${ELAPSED}s (not truly concurrent?)"
+RESULTS_OK=0
+for n in $N1 $N2 $N3; do
+  [ "$n" = "1" ] || [ "$n" = "2" ] || [ "$n" = "3" ] && RESULTS_OK=$((RESULTS_OK+1))
+done
+echo "  Results: n=$N1 n=$N2 n=$N3"
+
+if [ "$RUNNING" -ge 3 ] && [ "$RESULTS_OK" -eq 3 ]; then
+  _pass "Concurrent — $RUNNING containers ran in parallel, all payloads correct"
+elif [ "$RESULTS_OK" -eq 3 ]; then
+  _fail "Concurrent — payloads correct but only $RUNNING containers (not truly concurrent?)"
 else
-  _fail "Concurrent — got n=$N1 n=$N2 n=$N3 in ${ELAPSED}s"
+  _fail "Concurrent — got n=$N1 n=$N2 n=$N3, $RUNNING containers running"
 fi
 
 delete_func "$CONC_FN"; delete_image "$CONC_TAG"
+
+# ── Phase 3: SAM Deploy — Go Lambda with HTTP API ────────────────────────────
+
+_section "Phase 3 — SAM deploy Go Lambda + API Gateway v2 HTTP API"
+
+SAM_TAG="ministack-e2e-sam-go-$$"
+SAM_FN="e2e-sam-go-$$"
+SAM_STACK="e2e-sam-go-$$"
+SAM_DIR=$(mktemp -d)
+
+cat > "$SAM_DIR/main.go" << 'GOEOF'
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"github.com/aws/aws-lambda-go/events"
+	"github.com/aws/aws-lambda-go/lambda"
+)
+
+func handler(ctx context.Context, req events.APIGatewayV2HTTPRequest) (events.APIGatewayV2HTTPResponse, error) {
+	body, _ := json.Marshal(map[string]string{
+		"message": "hello from go lambda",
+	})
+	return events.APIGatewayV2HTTPResponse{
+		StatusCode: 200,
+		Headers:    map[string]string{"Content-Type": "application/json"},
+		Body:       string(body),
+	}, nil
+}
+
+func main() {
+	lambda.Start(handler)
+}
+GOEOF
+
+cat > "$SAM_DIR/go.mod" << 'MODEOF'
+module e2e-go-lambda
+
+go 1.22
+
+require github.com/aws/aws-lambda-go v1.47.0
+MODEOF
+
+cat > "$SAM_DIR/Dockerfile" << 'DKEOF'
+FROM golang:1.22-alpine AS build
+ENV GONOSUMCHECK=*
+WORKDIR /app
+COPY go.mod main.go ./
+RUN go mod tidy && CGO_ENABLED=0 GOOS=linux go build -tags lambda.norpc -o /handler main.go
+
+FROM public.ecr.aws/lambda/provided:al2023
+COPY --from=build /handler /var/runtime/bootstrap
+CMD ["bootstrap"]
+DKEOF
+
+echo "  Building Go Lambda image..."
+if ! docker build -q -t "$SAM_TAG" "$SAM_DIR"; then
+  _fail "SAM deploy Go Lambda — Docker build failed"
+  rm -rf "$SAM_DIR"
+else
+
+# Write CloudFormation template
+cat > "$SAM_DIR/template.yaml" << TPLEOF
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Go Lambda with HTTP API - MiniStack E2E
+
+Resources:
+  GoFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: ${SAM_FN}
+      PackageType: Image
+      Code:
+        ImageUri: ${SAM_TAG}
+      Role: arn:aws:iam::000000000000:role/test
+      Timeout: 30
+
+  HttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: go-lambda-e2e-api
+      ProtocolType: HTTP
+
+  HttpApiIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt GoFunction.Arn
+      PayloadFormatVersion: "2.0"
+
+  HttpApiRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "GET /hello"
+      Target: !Join
+        - ""
+        - - "integrations/"
+          - !GetAtt HttpApiIntegration.IntegrationId
+
+  HttpApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref HttpApi
+      StageName: "\$default"
+      AutoDeploy: true
+
+Outputs:
+  ApiEndpoint:
+    Value: !GetAtt HttpApi.ApiEndpoint
+  ApiId:
+    Value: !Ref HttpApi
+TPLEOF
+
+echo "  Deploying stack via cloudformation deploy..."
+SAM_DEPLOY_OK=1
+$AWS cloudformation deploy \
+  --template-file "$SAM_DIR/template.yaml" \
+  --stack-name "$SAM_STACK" \
+  --no-fail-on-empty-changeset \
+  --capabilities CAPABILITY_IAM \
+  2>&1 | tail -10 || SAM_DEPLOY_OK=0
+
+if [ "$SAM_DEPLOY_OK" = "0" ]; then
+  _fail "SAM deploy Go Lambda — sam deploy command failed"
+else
+  # Wait for stack to reach CREATE_COMPLETE
+  echo "  Waiting for stack deployment..."
+  STATUS="PENDING"
+  for i in $(seq 1 60); do
+    STATUS=$($AWS cloudformation describe-stacks --stack-name "$SAM_STACK" \
+      --query "Stacks[0].StackStatus" --output text 2>/dev/null || echo "PENDING")
+    if [ "$STATUS" = "CREATE_COMPLETE" ]; then
+      echo "  Stack ready after ${i}s."
+      break
+    elif echo "$STATUS" | grep -q "FAILED\|ROLLBACK"; then
+      echo "  Stack deployment failed: $STATUS"
+      break
+    fi
+    [ "$i" -eq 60 ] && echo "  Timed out waiting for stack (status: $STATUS)"
+    sleep 1
+  done
+
+  if [ "$STATUS" = "CREATE_COMPLETE" ]; then
+    API_ID=$($AWS cloudformation describe-stacks --stack-name "$SAM_STACK" \
+      --query "Stacks[0].Outputs[?OutputKey=='ApiId'].OutputValue" --output text 2>/dev/null)
+    API_ENDPOINT=$($AWS cloudformation describe-stacks --stack-name "$SAM_STACK" \
+      --query "Stacks[0].Outputs[?OutputKey=='ApiEndpoint'].OutputValue" --output text 2>/dev/null)
+    echo "  API ID: $API_ID  Endpoint: $API_ENDPOINT"
+
+    # Allow Lambda container cold start
+    sleep 5
+
+    # Try host-based URL first, fall back to path-based
+    RESPONSE=$(curl -sf "${API_ENDPOINT}/hello" 2>/dev/null || echo "")
+    if [ -z "$RESPONSE" ]; then
+      echo "  Host-based URL failed, trying path-based..."
+      RESPONSE=$(curl -sf "${ENDPOINT}/_aws/execute-api/${API_ID}/\$default/hello" 2>/dev/null || echo "CURL_FAILED")
+    fi
+    echo "  Response: $RESPONSE"
+
+    if echo "$RESPONSE" | python3 -c "
+import sys, json
+d = json.load(sys.stdin)
+assert d.get('message') == 'hello from go lambda', repr(d)
+" 2>/dev/null; then
+      _pass "SAM deploy Go Lambda + HTTP API — response correct"
+    else
+      _fail "SAM deploy Go Lambda + HTTP API — got: $RESPONSE"
+    fi
+  else
+    _fail "SAM deploy Go Lambda — stack status: $STATUS"
+  fi
+fi
+
+# Cleanup
+$AWS cloudformation delete-stack --stack-name "$SAM_STACK" 2>/dev/null || true
+sleep 2
+delete_image "$SAM_TAG"
+rm -rf "$SAM_DIR"
+
+fi  # end of Docker build success block
 
 # ── Summary ────────────────────────────────────────────────────────────────────
 

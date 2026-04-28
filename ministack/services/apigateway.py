@@ -534,7 +534,11 @@ async def _invoke_lambda_proxy(integration, api_id, stage, path, method, headers
             return 502, {"Content-Type": "application/json"}, json.dumps({"message": result.get("error")}).encode()
         lambda_response = result.get("result", {})
     else:
-        lambda_response = {"statusCode": 200, "body": "Mock response"}
+        result = await asyncio.to_thread(lambda_svc._execute_function, func_data, event)
+        if result.get("error"):
+            err_body = result.get("body", {})
+            return 502, {"Content-Type": "application/json"}, json.dumps({"message": err_body.get("errorMessage", "Internal Server Error")}).encode()
+        lambda_response = result.get("body", {})
 
     status = lambda_response.get("statusCode", 200)
     resp_headers = {"Content-Type": "application/json"}

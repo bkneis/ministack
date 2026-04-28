@@ -388,40 +388,49 @@ def _zip_inline(source: str | None, handler: str, runtime: str = "python3.12") -
 def _lambda_create(logical_id, props, stack_name):
     name = props.get("FunctionName") or _physical_name(stack_name, logical_id, max_len=64)
     arn = f"arn:aws:lambda:{get_region()}:{get_account_id()}:function:{name}"
-    runtime = props.get("Runtime", "python3.12")
-    handler = props.get("Handler", "index.handler")
+    code = props.get("Code", {})
+    image_uri = code.get("ImageUri")
+    package_type = props.get("PackageType", "Image" if image_uri else "Zip")
+    is_image = package_type == "Image"
+    runtime = props.get("Runtime", "" if is_image else "python3.12")
+    handler = props.get("Handler", "" if is_image else "index.handler")
     role = props.get("Role", f"arn:aws:iam::{get_account_id()}:role/dummy-role")
     timeout = int(props.get("Timeout", 3))
     memory = int(props.get("MemorySize", 128))
     env_vars = props.get("Environment", {}).get("Variables", {})
     description = props.get("Description", "")
     layers = props.get("Layers", [])
-    code = props.get("Code", {})
+
+    config = {
+        "FunctionName": name,
+        "FunctionArn": arn,
+        "Runtime": runtime,
+        "Role": role,
+        "Handler": handler,
+        "Description": description,
+        "Timeout": timeout,
+        "MemorySize": memory,
+        "LastModified": now_iso(),
+        "CodeSha256": "cfn-deployed",
+        "Version": "$LATEST",
+        "Environment": {"Variables": env_vars},
+        "Layers": [{"Arn": l} if isinstance(l, str) else l for l in layers],
+        "State": "Active",
+        "LastUpdateStatus": "Successful",
+        "PackageType": package_type,
+        "Architectures": props.get("Architectures", ["x86_64"]),
+        "EphemeralStorage": {"Size": props.get("EphemeralStorage", {}).get("Size", 512)},
+        "TracingConfig": props.get("TracingConfig", {"Mode": "PassThrough"}),
+        "RevisionId": new_uuid(),
+    }
+    if image_uri:
+        config["ImageUri"] = image_uri
+    if props.get("ImageConfig"):
+        config["ImageConfigResponse"] = {"ImageConfig": props["ImageConfig"]}
 
     func = {
-        "config": {
-            "FunctionName": name,
-            "FunctionArn": arn,
-            "Runtime": runtime,
-            "Role": role,
-            "Handler": handler,
-            "Description": description,
-            "Timeout": timeout,
-            "MemorySize": memory,
-            "LastModified": now_iso(),
-            "CodeSha256": "cfn-deployed",
-            "Version": "$LATEST",
-            "Environment": {"Variables": env_vars},
-            "Layers": [{"Arn": l} if isinstance(l, str) else l for l in layers],
-            "State": "Active",
-            "LastUpdateStatus": "Successful",
-            "PackageType": "Zip",
-            "Architectures": props.get("Architectures", ["x86_64"]),
-            "EphemeralStorage": {"Size": props.get("EphemeralStorage", {}).get("Size", 512)},
-            "TracingConfig": props.get("TracingConfig", {"Mode": "PassThrough"}),
-            "RevisionId": new_uuid(),
-        },
-        "code_zip": _zip_inline(code.get("ZipFile"), handler, runtime),
+        "config": config,
+        "code_zip": None if is_image else _zip_inline(code.get("ZipFile"), handler, runtime),
         "code_s3_bucket": code.get("S3Bucket"),
         "code_s3_key": code.get("S3Key"),
         "versions": {},
@@ -2532,6 +2541,61 @@ def _apigw_v2_stage_delete(physical_id, props):
 
 
 # ---------------------------------------------------------------------------
+# ApiGatewayV2 Integration
+# ---------------------------------------------------------------------------
+
+def _apigw_v2_integration_create(logical_id, props, stack_name):
+    api_id = props.get("ApiId", "")
+    int_id = new_uuid()[:8]
+    integration = {
+        "integrationId": int_id,
+        "integrationType": props.get("IntegrationType", "AWS_PROXY"),
+        "integrationUri": props.get("IntegrationUri", ""),
+        "integrationMethod": props.get("IntegrationMethod", "POST"),
+        "payloadFormatVersion": props.get("PayloadFormatVersion", "2.0"),
+        "timeoutInMillis": int(props.get("TimeoutInMillis", 30000)),
+        "connectionType": props.get("ConnectionType", "INTERNET"),
+        "description": props.get("Description", ""),
+    }
+    _apigw_v2._integrations.setdefault(api_id, {})[int_id] = integration
+    physical_id = f"{api_id}/{int_id}"
+    return physical_id, {"IntegrationId": int_id}
+
+
+def _apigw_v2_integration_delete(physical_id, props):
+    parts = physical_id.split("/", 1)
+    if len(parts) == 2:
+        api_id, int_id = parts
+        _apigw_v2._integrations.get(api_id, {}).pop(int_id, None)
+
+
+# ---------------------------------------------------------------------------
+# ApiGatewayV2 Route
+# ---------------------------------------------------------------------------
+
+def _apigw_v2_route_create(logical_id, props, stack_name):
+    api_id = props.get("ApiId", "")
+    route_id = new_uuid()[:8]
+    route = {
+        "routeId": route_id,
+        "routeKey": props.get("RouteKey", "$default"),
+        "target": props.get("Target", ""),
+        "authorizationType": props.get("AuthorizationType", "NONE"),
+        "apiKeyRequired": props.get("ApiKeyRequired", False),
+    }
+    _apigw_v2._routes.setdefault(api_id, {})[route_id] = route
+    physical_id = f"{api_id}/{route_id}"
+    return physical_id, {"RouteId": route_id}
+
+
+def _apigw_v2_route_delete(physical_id, props):
+    parts = physical_id.split("/", 1)
+    if len(parts) == 2:
+        api_id, route_id = parts
+        _apigw_v2._routes.get(api_id, {}).pop(route_id, None)
+
+
+# ---------------------------------------------------------------------------
 # SES EmailIdentity
 # ---------------------------------------------------------------------------
 
@@ -2863,6 +2927,8 @@ _RESOURCE_HANDLERS = {
     "AWS::Route53::RecordSet": {"create": _r53_record_set_create, "delete": _r53_record_set_delete},
     "AWS::ApiGatewayV2::Api": {"create": _apigw_v2_api_create, "delete": _apigw_v2_api_delete},
     "AWS::ApiGatewayV2::Stage": {"create": _apigw_v2_stage_create, "delete": _apigw_v2_stage_delete},
+    "AWS::ApiGatewayV2::Integration": {"create": _apigw_v2_integration_create, "delete": _apigw_v2_integration_delete},
+    "AWS::ApiGatewayV2::Route": {"create": _apigw_v2_route_create, "delete": _apigw_v2_route_delete},
     "AWS::SES::EmailIdentity": {"create": _ses_email_identity_create, "delete": _ses_email_identity_delete},
     "AWS::WAFv2::WebACL": {"create": _waf_web_acl_create, "delete": _waf_web_acl_delete},
     "AWS::CloudFront::Distribution": {"create": _cf_distribution_create, "delete": _cf_distribution_delete},
